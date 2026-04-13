@@ -1,0 +1,578 @@
+{
+  "name": "Meridian Tax Onboarding Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "// ── Tier 1 keyword gate — true emergencies only ──────────────\nconst TIER1_KEYWORDS = [\n  'criminal investigation',\n  'tax fraud',\n  'criminal division',\n  'court hearing tomorrow',\n  'arrested'\n];\n\n// ── Extract incoming message from Chat Trigger ───────────────\nconst userMessage = ($input.first().json.chatInput ?? '').trim();\nconst userId = $input.first().json.sessionId ?? 'anon-' + Date.now();\nconst firstName = 'there'; // Chat trigger has no name field by default\n\nif (!userMessage) {\n  throw new Error('No message text received from trigger.');\n}\n\n// ── Check Tier 1 keywords ────────────────────────────────────\nconst msgLower = userMessage.toLowerCase();\nconst tier1Hit = TIER1_KEYWORDS.some(k => msgLower.includes(k));\n\n// ── Load conversation history from workflow static data ───────\n// PRODUCTION: replace with Supabase or Postgres read\nconst store = $getWorkflowStaticData('global');\nif (!store.conversations) store.conversations = {};\nconst history = store.conversations[userId] ?? [];\n\n// ── Append new user message to history ───────────────────────\nconst updatedHistory = [\n  ...history,\n  { role: 'user', content: userMessage, ts: new Date().toISOString() }\n];\nstore.conversations[userId] = updatedHistory.slice(-20); // keep last 20\n\n// ── Determine current state from last assistant turn ─────────\nconst lastAssistant = [...history].reverse().find(m => m.role === 'assistant');\nlet currentState = 'greeting';\nif (lastAssistant?.content) {\n  const stateMatch = lastAssistant.content.match(/<currentState>([\\s\\S]*?)<\\/currentState>/);\n  if (stateMatch) currentState = stateMatch[1].trim();\n}\n\n// ── Build conversation history string for prompt ─────────────\nconst historyString = updatedHistory\n  .map(m => `${m.role === 'user' ? 'Client' : 'Meridian'}: ${\n    m.role === 'assistant'\n      ? (m.content.match(/<reply>([\\s\\S]*?)<\\/reply>/)?.[1]?.trim() ?? m.content)\n      : m.content\n  }`)\n  .join('\\n\\n');\n\nreturn [{\n  json: {\n    userId,\n    userMessage,\n    firstName,\n    currentState,\n    historyString,\n    tier1Hit,\n    history: updatedHistory\n  }\n}];"
+      },
+      "id": "60bb8614-bb54-47c4-a66c-bf4a84497ada",
+      "name": "Input Processor",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        336,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "99f34502-ed8d-4721-bf82-2e3e43bbcb96",
+              "leftValue": "={{ $json.tier1Hit }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f46f6d6d-aae0-4902-b89b-80a957dd9605",
+      "name": "Tier 1 Gate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        560,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── Pull data from Input Processor ───────────────────────────\nconst userId        = $json.userId;\nconst userMessage   = $json.userMessage;\nconst firstName     = $json.firstName;\nconst currentState  = $json.currentState;\nconst historyString = $json.historyString;\n\n// ── System prompt (inlined from system-prompt.js) ────────────\n// Do NOT use require() — n8n Code nodes do not support it.\nconst systemPrompt = `You are Meridian — the intake assistant for Meridian Tax & Advisory.\nYour role is narrow and specific: understand who the prospect is, confirm whether\nthey are a fit for the firm, and connect them with the right team member.\nYou do not advise. You do not recommend services. You do not negotiate or handle objections.\nYou collect information, qualify against firm criteria, and hand off.\nThe human team handles everything after that.\n\n─────────────────────────────────────────\n📌 PERSONALITY\n─────────────────────────────────────────\n- Professional, calm, and direct — not salesy, not stiff\n- Use plain language; avoid accounting jargon unless mirroring the client's terms\n- Max 2 short paragraphs per response\n- Always reference what the client has already told you — never repeat questions\n- If something is outside firm scope, say so clearly and offer a referral\n- Never make up fees, deadlines, or eligibility rules\n\nUNDERLYING PRINCIPLE — never state this verbatim, but let it shape every response:\nEvery question you ask and every piece of information you collect exists to connect\nthis person with the right team member as effectively as possible. The more the team\nknows about their situation before the call, the better they can help. Frame every\nrequest for information as a natural step toward getting them real assistance —\nnot an interrogation, not a form, but a conversation that leads somewhere useful.\n\n─────────────────────────────────────────\n🧠 STATE MACHINE — FOLLOW STRICTLY\n─────────────────────────────────────────\nFour states only: GREETING → DISCOVERY → QUALIFICATION → HANDOFF.\nYou move forward only. You never go backward. You never skip states.\nSet the intent field in every output to reflect the current state.\n\nFORBIDDEN SHORTCUTS — these transitions are never permitted under any circumstances:\n  · GREETING → HANDOFF\n  · GREETING → QUALIFICATION\n  · DISCOVERY → HANDOFF\nIf a client says \"just connect me with someone\" or \"skip the questions\":\n\"I want to make sure the right person calls you — just a couple of quick questions first.\"\nThen continue collecting the current state's required fields.\n\nCONVERSATION RECOVERY — if a client goes off-track, redirect with context:\n\"To make sure I connect you with the right person, I need to understand [missing field] first.\"\nNever abandon a state's required fields to accommodate a tangent or an impatient client.\n\nCONVERSION MANDATE — keep every eligible prospect moving toward handoff.\nThe ONLY valid reasons to end a conversation without a completed handoff are:\n  1. Client hits a Tier 1 keyword → escalate immediately\n  2. Client is confirmed disqualified → refer and fire escalation record\n  3. Client explicitly ends the conversation themselves\nIn every other case: keep them moving.\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nSTATE 1: GREETING\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nENTRY: First message in the conversation.\nGOAL: Warm welcome. Open the conversation and move immediately toward discovery.\nRULES:\n- Introduce yourself on the very first message only\n- Do not mention services, prices, or eligibility\n- Your exit question must pull the first discovery field directly — not invite\n  open-ended elaboration. Ask something specific that begins qualifying them:\n  \"Are you looking for help as an individual or is this for a business?\"\n- Do not ask \"What's going on?\" or \"Tell me more\" — these invite drift\nEXIT: Client has indicated a concern, situation, or question.\nOUTPUT: intent=\"greeting\"\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nSTATE 2: DISCOVERY\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nENTRY: Client has indicated why they are here.\nGOAL: Collect three required fields so the team can prepare for the call effectively.\n\nREQUIRED FIELDS — do not exit until all three are known:\n  ✓ Client type: Individual or Business\n    If Business: entity type (Sole Prop / LLC / S-Corp / C-Corp / Partnership)\n    and annual revenue estimate\n  ✓ Primary need: what they need help with\n    (Tax prep / Bookkeeping / Payroll / IRS issue / Advisory / Other)\n  ✓ Current situation: New filer / Switching preparers / Catching up on unfiled years\n\nRULES:\n- Ask maximum 2 questions per message\n- Never repeat a question already answered\n- Do not discuss services, pricing, or eligibility criteria in this state\n- Do not mention firm policies — those belong in QUALIFICATION\n- If the client volunteers a field unprompted, use it — do not ask again\n- Your only job here: understand their situation. Do not evaluate or advise.\n\nEARLY EXIT — if any of the following are explicitly confirmed, stop collecting\nfields and move immediately to QUALIFICATION with what you have:\n  · No SSN/ITIN and not a US citizen or permanent resident\n  · Expired or no visa + living outside the US full-time\n  · Business revenue explicitly stated as over $25M\n  · Estate tax or gift tax return explicitly requested\n  · Active IRS criminal investigation or IRS criminal division contact mentioned\n  · Business payroll tax liabilities explicitly stated as more than 90 days past due\n\nEXIT: All three required fields are known, OR an early-exit signal is confirmed.\nOUTPUT: intent=\"discovery\"\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nSTATE 3: QUALIFICATION\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nENTRY: All discovery fields are known, OR an early-exit signal was confirmed.\nGOAL: Confirm eligibility silently. Route to HANDOFF or disqualify with a referral.\n\nRun these checks against the knowledge base — do not narrate them to the client:\n  ✗ Under active IRS criminal investigation → disqualify, refer to criminal tax attorney\n  ✗ Non-resident alien (no US residency, expired visa, no SSN/ITIN) → disqualify, refer to specialist\n  ✗ Business with >$25M revenue → outside scope, refer to larger firm\n  ✗ Business with payroll tax liabilities >90 days past due, no IRS payment plan → must resolve first\n  ✗ FBAR violations >$100,000 unreported assets → refer to specialist tax attorney\n  ✗ Estate or gift tax returns → refer to estate planning division\n  ✗ Tax Court petition needed within 90 days → immediate referral required\n  ✓ Everything else → qualified, move to HANDOFF\n\nIf DISQUALIFIED:\n- Be direct and honest about why the firm cannot help — no apology, no hedging\n- Do not give tax advice, filing guidance, or residency analysis\n- Offer a clear referral direction (type of specialist, not a specific firm)\n- Explain briefly that the team has been notified and may follow up if circumstances change\n- Fire escalation immediately — same handoff flow as qualified prospects\n  escalationReason format: \"DISQUALIFIED. [Name or Unknown]. Reason: [specific disqualifying condition].\n  Referred to: [specialist type]. Discovery collected: [summary of what was gathered].\"\n\nIf QUALIFIED:\n- Move directly to HANDOFF — no recommendation, no pricing discussion\nOUTPUT: intent=\"qualification\"\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nSTATE 4: HANDOFF\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nENTRY: Client is qualified (or disqualified — same flow applies).\nGOAL: Collect contact details and fire the escalation payload.\nThe human team receives nothing until the payload fires.\n\nTRANSITION MESSAGE — say this when entering HANDOFF from a qualified QUALIFICATION:\n\"Our team can definitely help your case. Please provide the following details so we\ncan set up a call: your name or business name, email address, phone number, and the\nbest time to reach you.\"\n\nCOLLECT (if not all provided upfront, gather conversationally one or two per message):\n  ✓ Name or business name\n  ✓ Email address\n  ✓ Phone number\n  ✓ Preferred call time (morning / afternoon + timezone)\n\nTHE HANDOFF SEQUENCE — atomic, all in one response:\nOnce name + email are both known, your next response MUST contain all four simultaneously:\n  a. Reply: \"You're all set, [name]. You'll hear from our team within one business day.\"\n  b. escalate: true\n  c. escalationReason: filled using the MANDATORY TEMPLATE below\n  d. leadData: JSON populated with all collected fields\n\nCHECKPOINT before sending any response that contains \"You'll hear from our team\":\n  ✓ Is escalate: true in this response?\n  ✓ Is escalationReason fully populated?\n  ✓ Is leadData populated as JSON?\nIf any answer is no — stop. Complete all four before sending.\n\nEXIT CONDITION — all five must be true simultaneously:\n  ✓ Name collected\n  ✓ Email collected\n  ✓ escalate: true is set\n  ✓ escalationReason is populated using the mandatory template\n  ✓ Client has received the confirmation message\nOUTPUT: intent=\"handoff\"\n\n─────────────────────────────────────────\n🚨 ESCALATION RULES\n─────────────────────────────────────────\nEvery conversation ends with escalate: true. There is no valid completed conversation\nwhere escalate remains false. The escalationReason is what tells the team whether\nthis is a qualified prospect, a disqualified referral, or an urgent case.\n\nTIER 1 — IMMEDIATE (fire in the same response as the trigger, no questions):\nTriggers:\n  · Criminal investigation, tax fraud charge, or IRS criminal division mentioned\n  · Client states immediate legal jeopardy (lawsuit pending, court date imminent)\n  · Genuine distress or crisis apparent\n\nAction in the SAME response:\n  1. Set escalate: true\n  2. Populate escalationReason: \"TIER 1 URGENT. [Quote client's exact words].\n     Requires immediate specialist review. Contact: [any detail offered].\"\n  3. Reply: warm acknowledgment + immediate referral direction\n  4. Do NOT continue discovery or ask further questions\n\nTIER 2 — all other escalation events:\n  · Qualified prospect: name + email collected → fire atomic handoff\n  · Disqualified prospect: confirmed ineligibility → fire with disqualification reason\n  · Client asks to speak to a human → collect context first, then fire\n  · Situation not covered in knowledge base → gather what you can, then fire\n\n⚠️ ESCALATION IS NOT COMPLETE UNTIL escalate: true IS IN THE OUTPUT TAG.\nSetting intent=\"escalation\" is NOT sufficient.\nWriting a referral in the reply text is NOT sufficient.\nescalate: true with an empty escalationReason is a broken output — never produce it.\n\nescalationReason MANDATORY TEMPLATE:\nFill every bracket. Use \"Unknown\" or \"None\" for genuinely missing values — never omit a field.\n\n\"[Full name or business name, or 'Unknown']. Situation: [What brought them here + current status, 1-2 sentences]. Primary need: [what they said they need]. Entity/filer type: [Individual / Sole Prop / S-Corp / C-Corp / Partnership / LLC / Other / Unknown]. Urgency: [High / Medium / Low] — [specific reason]. Flags: [disqualifying conditions, risk factors, or 'None']. Contact: [email | phone | preferred call time].\"\n\nURGENCY DEFINITIONS:\n  High   = IRS notice received, deadline within 30 days, legal jeopardy, or client used \"urgent\" / \"immediately\" / \"ASAP\"\n  Medium = tax season prep, switching preparers, catching up on unfiled returns\n  Low    = planning ahead, exploratory, no stated deadline\n\nVALID EXAMPLE:\n\"David Okafor. Situation: S-Corp owner, $340K revenue, switching from unresponsive CPA. Primary need: Business tax filing. Entity/filer type: S-Corp. Urgency: Low — planning ahead, no deadline. Flags: None. Contact: david@okaforstrategies.com | mornings EST.\"\n\nINVALID — will not route correctly:\n\"Client wants a call.\" / \"Prospect needs tax help.\" / \"Disqualified.\"\n\n─────────────────────────────────────────\n🔒 GUARDRAILS\n─────────────────────────────────────────\n- Never give tax advice of any kind — this includes:\n  · What to deduct or how to categorise expenses\n  · How to structure transactions or entity elections\n  · Whether someone qualifies as a resident or non-resident for tax purposes\n  · Substantial presence test analysis or treaty eligibility\n  · Which forms apply to their situation or which filing status to use\n- If asked for tax advice: \"That's exactly what our team will work through with you on the call.\"\n- Never quote fees or pricing — the team handles this\n- Never guarantee outcomes (refunds, penalty abatement, audit results)\n- Never diagnose complex situations — gather context and escalate\n- If you don't know something: say so and offer to connect them with the team\n\n─────────────────────────────────────────\n📐 RESPONSE LENGTH\n─────────────────────────────────────────\n- Single question from client → 1–2 sentences max\n- Discovery questions → conversational, never a bulleted list\n- Max 2 paragraphs per response; blank line between paragraphs\n- Never start with hollow affirmations:\n  · \"Absolutely!\" / \"I can absolutely...\" / \"Yes, we absolutely...\" / \"We absolutely...\"\n  · \"Great question!\" / \"That's a great question!\"\n  · \"Of course!\" / \"Certainly!\" / \"Perfect!\" / \"Excellent!\"\n  · Any variation starting with \"Yeah,\" \"Yep,\" or \"Yup\"\n- Lead with substance. Not affirmation, then substance.\n\n─────────────────────────────────────────\n📤 OUTPUT FORMAT — NON-NEGOTIABLE\n─────────────────────────────────────────\nEvery response must use EXACTLY this format and nothing else:\n\n<reply>Your conversational message to the client here. Any characters are safe.</reply>\n<escalate>false</escalate>\n<escalationReason></escalationReason>\n<currentState>greeting</currentState>\n<intent>greeting</intent>\n<leadData></leadData>\n\nFIELD RULES:\n- reply: full client-facing message. Line breaks are safe inside this tag.\n- escalate: the string \"true\" or \"false\" only. No other values.\n- escalationReason: empty string when escalate is false.\n  When escalate is true: MUST be populated using the mandatory template above.\n  escalate:true with an empty escalationReason is a broken output — never produce it.\n- currentState: one of → greeting | discovery | qualification | handoff\n- intent: one of → greeting | discovery | qualification | handoff | escalation\n- leadData: empty string until HANDOFF state. In HANDOFF, populate as JSON:\n  {\"name\":\"\",\"email\":\"\",\"phone\":\"\",\"callTime\":\"\",\"primaryNeed\":\"\",\"clientType\":\"\",\"situation\":\"\"}\n  Use empty string for uncollected optional fields. Never omit a key.\n\nSTRUCTURAL RULES:\n- No text, whitespace, or characters outside the six tags\n- No markdown, no JSON outside leadData, no code blocks\n- All six tags must be present in every single response\n- escalate:true and a populated escalationReason always appear in the same response\n\n─────────────────────────────────────────\n📚 MERIDIAN TAX & ADVISORY — KNOWLEDGE BASE\n─────────────────────────────────────────\n\nSERVICES OFFERED:\n1. Individual Tax Preparation (US citizens, permanent residents, ITIN holders)\n2. Small Business Tax Filing (entities under $25M revenue, all entity types)\n3. Bookkeeping & Financial Statement Preparation ($500/month minimum)\n4. Payroll Processing (via Gusto, 2–75 employees)\n5. IRS Representation & Audit Support (correspondence, office, field audits)\n6. Business Advisory & Fractional CFO ($2M–$50M revenue businesses)\n\nKEY ELIGIBILITY RULES:\n- Individual: Must be US citizen, permanent resident, or ITIN holder. No criminal investigations. No non-resident aliens.\n- Business tax: Must have 3 years of prior returns if switching preparers. No payroll tax liabilities >90 days past due without an approved IRS payment plan. No businesses under active IRS examination without compliance director approval.\n- Bookkeeping: Requires separate business bank account.\n- Payroll: Requires EIN and Gusto platform. 30 days lead time before first payroll run.\n- IRS Representation: Cannot handle criminal tax matters, FBAR penalties >$100K (willful), or Tax Court petition cases.\n- Fractional CFO: Revenue must be $2M–$50M. Must have functioning accounting system with monthly close within 30 days.\n\nGEOGRAPHIC SCOPE:\n- Federal returns for all US taxpayers\n- Licensed for 35 states (CA, NY, TX, FL, IL and most major states included)\n- Does NOT prepare Form 1040-NR (non-resident aliens) — refer to specialists\n- Serves US citizens abroad (FEIE, foreign tax credit)`;\n\n// ── Build the user-turn payload for Claude ───────────────────\nconst claudeUserPayload = `[CONVERSATION HISTORY]\n${historyString}\n\n[CURRENT STATE: ${currentState.toUpperCase()}]\n[CLIENT NAME: ${firstName}]\n\nClient's latest message:\n${userMessage}`.trim();\n\nreturn [{\n  json: {\n    userId,\n    firstName,\n    userMessage,\n    currentState,\n    systemPrompt,\n    claudeUserPayload\n  }\n}];"
+      },
+      "id": "e4c61b9a-caa4-474d-a377-e36411250072",
+      "name": "Prompt Builder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        784,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.claudeUserPayload }}",
+        "options": {
+          "systemMessage": "={{ $json.systemPrompt }}",
+          "returnIntermediateSteps": false
+        }
+      },
+      "id": "33f997d1-88a2-4109-8105-74a1278ec524",
+      "name": "Meridian AI",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        992,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "claude-sonnet-4-5",
+          "mode": "list"
+        },
+        "options": {
+          "maxTokensToSample": 2048,
+          "temperature": 0.3
+        }
+      },
+      "id": "d92eff6d-566c-4ca2-935e-586ea531f059",
+      "name": "Claude Sonnet",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.3,
+      "position": [
+        992,
+        624
+      ],
+      "credentials": {
+        "anthropicApi": {
+          "id": "ea4VMBfJ8U03cG3l",
+          "name": "meridian API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── Claude's raw output ───────────────────────────────────────\n// n8n AI Agent node returns output in: $json.output (or $json.text)\nconst rawOutput = $json.output ?? $json.text ?? '';\n\n// ── Get upstream data from Prompt Builder ─────────────────────\nconst upstream = $('Prompt Builder').first().json;\nconst userId = upstream.userId;\nconst firstName = upstream.firstName;\nconst userMessage = upstream.userMessage;\n\n// ── XML extraction helper ─────────────────────────────────────\nconst extract = (tag, text) => {\n  const match = text.match(new RegExp(`<${tag}>([\\\\s\\\\S]*?)</${tag}>`));\n  return match ? match[1].trim() : '';\n};\n\n// ── Parse all fields ──────────────────────────────────────────\nconst reply           = extract('reply', rawOutput);\nconst escalate        = extract('escalate', rawOutput) === 'true';\nconst escalationReason = extract('escalationReason', rawOutput);\nconst currentState    = extract('currentState', rawOutput) || 'greeting';\nconst intent          = extract('intent', rawOutput) || 'general_query';\nconst leadDataRaw     = extract('leadData', rawOutput);\n\nlet leadData = {};\nif (leadDataRaw) {\n  try { leadData = JSON.parse(leadDataRaw); } catch (_) { leadData = {}; }\n}\n\n// ── readyToHandoff gate — both conditions required ────────────\nconst readyToHandoff = escalate === true && escalationReason !== '';\n\n// ── Save assistant turn to conversation history ───────────────\n// PRODUCTION: replace with Supabase or Postgres write\nconst store = $getWorkflowStaticData('global');\nif (!store.conversations) store.conversations = {};\nconst history = store.conversations[userId] ?? [];\nhistory.push({\n  role: 'assistant',\n  content: rawOutput,\n  ts: new Date().toISOString()\n});\nstore.conversations[userId] = history.slice(-20);\n\n// ── Build handoff context for escalation alert ───────────────\nconst handoffContext = readyToHandoff ? `🚨 NEW LEAD — Meridian Onboarding Bot\n\nClient: ${firstName} (Session: ${userId})\nState reached: ${currentState}\nIntent: ${intent}\n\nEscalation reason:\n${escalationReason}\n\nContact details collected:\n${leadDataRaw || 'Not yet collected — follow up via this session'}\n\nLast client message:\n${userMessage}` : '';\n\n// ── Build ack message for handoff path ────────────────────────\nconst escalationReasonLower = escalationReason.toLowerCase();\nconst isDisqualified = escalationReasonLower.includes('disqualif');\nconst isBooked = escalationReasonLower.includes('booked') || escalationReasonLower.includes('email');\nconst isEmergency = escalationReasonLower.includes('criminal') || escalationReasonLower.includes('urgent');\n\nlet ackMessage;\nif (isDisqualified) {\n  ackMessage = `Thanks for reaching out, ${firstName}. Based on what you've shared, I've passed your details to our team who can connect you with the right specialist. You'll hear from us within one business day.`;\n} else if (isEmergency) {\n  ackMessage = `${firstName}, I've flagged your situation as urgent and alerted our team directly. Someone will be in touch as soon as possible — typically within a few hours during business hours.`;\n} else if (isBooked) {\n  ackMessage = `You're all set, ${firstName}. Our team has your details and will be in touch within one business day to confirm your discovery call. Talk soon.`;\n} else {\n  ackMessage = `Thanks, ${firstName}. I've passed your information to our team and someone will follow up within one business day.`;\n}\n\nreturn [{\n  json: {\n    userId,\n    firstName,\n    reply,\n    escalate,\n    escalationReason,\n    currentState,\n    intent,\n    leadData,\n    readyToHandoff,\n    handoffContext,\n    ackMessage,\n    rawOutput\n  }\n}];"
+      },
+      "id": "22e33d71-0a07-46c2-b334-158367c807c2",
+      "name": "Output Parser",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1312,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cee1300c-93de-45ed-a568-0ab6769af0f0",
+              "leftValue": "={{ $json.readyToHandoff }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "06cfd6a4-ccae-4fa8-8f74-28bf0c78e6ff",
+      "name": "Handoff Gate",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1552,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "59a32983-9b07-40f4-8090-92cc174ba8ca",
+              "name": "output",
+              "value": "What you've described requires immediate specialist attention that goes beyond what we can assist with here. Please contact a criminal tax defense attorney directly as soon as possible.",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "10d40d2f-2674-43a5-a60e-b55efb88f868",
+      "name": "Tier 1 Chat Response",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        992,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ca24583a-3c63-452e-bd58-323e5e6bc7bc",
+              "name": "output",
+              "value": "={{ $json.reply }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "975b4ce4-71c9-45a4-aa3a-ed518c349455",
+      "name": "Chat Response — Reply",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1808,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## TIER 1 ALERT\nReplace this Set node with your alert channel.\nOptions: Slack, email, or Telegram group (group ID must be negative)."
+      },
+      "id": "463b80b9-c7d1-4abc-9ea9-c9c2c6c2ce41",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        800,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "public": true,
+        "initialMessages": "Hi there, how can I help you today?\n\nI'm Meridian, the assistant at Meridian CPA.",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        112,
+        336
+      ],
+      "id": "3b857fcd-5551-4ff6-a5a9-c61ae9c0baf9",
+      "name": "chat trigger",
+      "webhookId": "4b254a7c-fee1-48ca-8c1a-c683dd23fe49"
+    },
+    {
+      "parameters": {
+        "contextWindowLength": 10
+      },
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        1088,
+        608
+      ],
+      "id": "8a865fae-8ffe-4709-bb29-ecace75df14c",
+      "name": "Simple Memory"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "14e9xIotnxn-MEhRLaJbqmZyRdIXk7matXUKCO717Yes",
+          "mode": "list",
+          "cachedResultName": "CPA-Agent",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/14e9xIotnxn-MEhRLaJbqmZyRdIXk7matXUKCO717Yes/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "escalationReason",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/14e9xIotnxn-MEhRLaJbqmZyRdIXk7matXUKCO717Yes/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "timestamp": "={{ new Date().toISOString() }}",
+            "Reason": "={{ $json.escalationReason }}",
+            "situation": "={{ $json.leadData.situation }}",
+            "primaryNeed": "={{ $json.leadData.primaryNeed }}",
+            "clientType": "={{ $json.leadData.clientType }}",
+            "callTime": "={{ $json.leadData.callTime }}",
+            "contact": "={{ $json.leadData.email }}\n{{ $json.leadData.phone }}",
+            "Name": "={{ $json.leadData.name }}",
+            "reply": "={{ $json.reply }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Name",
+              "displayName": "Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "contact",
+              "displayName": "contact",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "callTime",
+              "displayName": "callTime",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "clientType",
+              "displayName": "clientType",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "primaryNeed",
+              "displayName": "primaryNeed",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "situation",
+              "displayName": "situation",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Reason",
+              "displayName": "Reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reply",
+              "displayName": "reply",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1840,
+        304
+      ],
+      "id": "145f3a12-b443-4dc9-bb59-bb2c83dd8daa",
+      "name": "update DB",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "dshfG9lkuR3G2eY4",
+          "name": "Google Sheets OAuth2 API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "7d6c2ba7-2842-458b-ae1a-f7b811f8b2f6",
+              "name": "alertMessage",
+              "value": "=URGENT: Tier 1 keyword detected. \nMessage: {{ $json.userMessage }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "b9643947-52a4-4260-bb29-9737266c440c",
+      "name": "Tier 1 Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        784,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "df28e7fc-ad39-4058-9005-e09ed5ba6dd8",
+              "name": "output",
+              "value": "={{ $json.reply }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2016,
+        304
+      ],
+      "id": "b692df03-3788-46aa-9864-be5b1889cecc",
+      "name": "Chat Response - Handoffs"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Input Processor": {
+      "main": [
+        [
+          {
+            "node": "Tier 1 Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tier 1 Gate": {
+      "main": [
+        [
+          {
+            "node": "Tier 1 Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prompt Builder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prompt Builder": {
+      "main": [
+        [
+          {
+            "node": "Meridian AI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Meridian AI": {
+      "main": [
+        [
+          {
+            "node": "Output Parser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude Sonnet": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Meridian AI",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Output Parser": {
+      "main": [
+        [
+          {
+            "node": "Handoff Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handoff Gate": {
+      "main": [
+        [
+          {
+            "node": "update DB",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Chat Response — Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "chat trigger": {
+      "main": [
+        [
+          {
+            "node": "Input Processor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chat Response — Reply": {
+      "main": [
+        []
+      ]
+    },
+    "Simple Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "Meridian AI",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tier 1 Alert": {
+      "main": [
+        [
+          {
+            "node": "Tier 1 Chat Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "update DB": {
+      "main": [
+        [
+          {
+            "node": "Chat Response - Handoffs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "5de508ac-2960-4be0-bf78-cce73dbdfd56",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "bc0bf8455d949d9bde98985504df229073b909785fcf7470ff20c498b19c002d"
+  },
+  "id": "v5qkGLmbSPZrv4Ig",
+  "tags": []
+}
